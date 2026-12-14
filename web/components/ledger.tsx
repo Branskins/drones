@@ -25,7 +25,6 @@ export default async function Ledgers() {
           <th style={{ border: '1px solid #ddd', padding: '8px', textAlign: 'right' }}>Fee (USD)</th>
           <th style={{ border: '1px solid #ddd', padding: '8px', textAlign: 'right' }}>P&L</th>
           <th style={{ border: '1px solid #ddd', padding: '8px', textAlign: 'right' }}>Gain %</th>
-          <th style={{ border: '1px solid #ddd', padding: '8px', textAlign: 'center' }}>Action</th>
         </tr>
       </thead>
       <LedgerTable trades={trades ?? []} />

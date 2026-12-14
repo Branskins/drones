@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { markTradeAsSold } from '@/app/actions/trades';
 import type { TickerData } from '@/lib/kraken';
 
 interface Trade {
@@ -52,13 +51,6 @@ export default function LedgerTable({ trades }: { trades: Trade[] }) {
             </td>
             <td style={{ border: '1px solid #ddd', padding: '8px', textAlign: 'right', color: gainPct !== null ? (gainPct >= 0 ? 'green' : 'red') : undefined }}>
               {gainPct !== null ? `${gainPct.toFixed(2)}%` : '—'}
-            </td>
-            <td style={{ border: '1px solid #ddd', padding: '8px', textAlign: 'center' }}>
-              <form action={markTradeAsSold.bind(null, trade.base_ledger_id)}>
-                <button type="submit" style={{ padding: '4px 12px', cursor: 'pointer' }}>
-                  Trade
-                </button>
-              </form>
             </td>
           </tr>
         );

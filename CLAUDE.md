@@ -8,7 +8,7 @@ This repo has three parts that share one Supabase Postgres database:
 
 - **Root (Python)** — a batch pipeline that pulls trading data from the Kraken exchange API and syncs it into Supabase.
 - **`bot/` + `backtest/` (Python)** — an autonomous trading bot (paper/live modes, run by GitHub Actions cron) and the backtest harness that selects its strategies. Design doc: `docs/autonomous-trading-plan.md`; pending manual steps: `docs/human-actions.md`.
-- **`web/`** — a Next.js 16 (App Router) dashboard that reads that data, lets a signed-in user place sell orders through Kraken, and shows bot performance at `/performance`.
+- **`web/`** — a read-only Next.js 16 (App Router) dashboard: bot activity at `/`, trade history at `/ledger`. It places no orders.
 
 The pipeline and web app are not deployed together and have no shared build tooling; treat them as separate projects that happen to live in one repo. The bot imports from the pipeline's `utils/kraken.py`.
 
@@ -48,7 +48,7 @@ There is no test suite or linter configured for the Python code.
 - `sql/*.ddl.sql` — reference DDL for the 4 pipeline tables (`ledgers`, `trades`, `trades_history`, `realized_pnl`); not applied automatically, kept in sync with Supabase manually. `sql/bot.ddl.sql` is the exception — it IS applied by `--setup`.
 - SQL is formatted per `.sqlfluff` (postgres dialect, upper-case keywords, 4-space indent).
 
-The trade lifecycle across tables: `ledgers` (raw Kraken ledger entries) → `trades` (reconstructed buy legs, status `available` until sold) → on sell, `web/app/actions/trades.ts` places a live Kraken order and flips status to `sold` (via an intermediate `selling` claim state that prevents double-sells) → `realized_pnl` (computed once a `trades_history` sell row exists for that `order_txid`; fills are aggregated per order to handle partial fills).
+The trade lifecycle across tables: `ledgers` (raw Kraken ledger entries) → `trades` (reconstructed buy legs, status `available` until sold) → when the bot sells a legacy lot, `bot/executor.py` flips its row to `sold` → `realized_pnl` (computed once a `trades_history` sell row exists for that `order_txid`; fills are aggregated per order to handle partial fills).
 
 ## Trading bot (`bot/`) and backtests (`backtest/`)
 
@@ -84,7 +84,7 @@ npm run start
 npm run lint     # eslint
 ```
 
-Requires `web/.env.local` (see `.env.local.example`): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` (browser-safe, RLS-protected), plus `PUBLIC_KEY` / `PRIVATE_KEY` (Kraken, server-only — used to place live orders). No test suite is configured.
+Requires `web/.env.local` (see `.env.local.example`): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` (browser-safe, RLS-protected). No Kraken keys: the web app only reads the public ticker. No test suite is configured.
 
 ### Architecture
 
@@ -92,8 +92,6 @@ Requires `web/.env.local` (see `.env.local.example`): `NEXT_PUBLIC_SUPABASE_URL`
   - `lib/supabase/client.ts` — browser (Client Components, e.g. the login form).
   - `lib/supabase/server.ts` — Server Components / Route Handlers / Server Actions (cookie read/write via `next/headers`).
   - `lib/supabase/proxy.ts` — the proxy/middleware request-response cycle (cookie read/write via the `NextRequest`/`NextResponse` pair).
-- **Data flow**: `app/page.tsx` → `components/ledger.tsx` (Server Component) queries `trades` directly via Supabase (open, unsold BTC/ETH trades) and renders `components/ticker.tsx` + `components/ledger-table.tsx` (both Client Components). `app/performance/page.tsx` (Server Component) renders the bot's equity snapshots, open lots/orders, legacy lot aging, and recent events.
-- **Kraken integration** (`lib/kraken.ts`, server-only — signs requests with `PUBLIC_KEY`/`PRIVATE_KEY`):
-  - `fetchPriceData()` — public ticker for BTC/ETH, cached 30s (`next: { revalidate: 30 }`), exposed to the client via `app/api/ticker/route.ts` and polled every 30s from `ticker.tsx`/`ledger-table.tsx`.
-  - `addOrder()` — places a live market order. Invoked only from `app/actions/trades.ts`'s `markTradeAsSold` Server Action: looks up the trade, maps its asset to a Kraken pair (`XXBT`→`XBTUSD`, `XETH`→`ETHUSD`), places a **real market sell order**, then updates the `trades` row to `status: 'sold'` with the returned `order_txid`. Be careful modifying this path — it executes real trades against a live Kraken account, not a sandbox.
-  - P&L shown in `ledger-table.tsx` is computed client-side against the live bid price polled from `/api/ticker`, separately from the server-side `realized_pnl` table populated by the Python pipeline.
+- **Data flow**: `app/page.tsx` (Server Component) is the bot dashboard: stale-run warning (`STALE_AFTER_HOURS`), unsold-lot totals, realized profit by month, resting orders and lots with distance to target, and events worded by `lib/describe-event.ts`. Calculations are pure functions in `lib/bot-stats.ts`. `app/ledger/page.tsx` → `components/ledger.tsx` lists `trades` rows with status `available` (read-only). `/performance` redirects to `/`.
+- **Kraken integration** (`lib/kraken.ts`): `fetchPriceData()` — public ticker for BTC/ETH, cached 30s (`next: { revalidate: 30 }`), used by the dashboard and exposed to the client via `app/api/ticker/route.ts` (polled every 30s from `ticker.tsx`/`ledger-table.tsx`). Selling was removed on purpose: the bot manages every lot, and a manual sell would not update its `lots` table.
+- P&L on `/ledger` is computed client-side against the live bid price, separately from the server-side `realized_pnl` table populated by the Python pipeline.
