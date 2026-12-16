@@ -5,6 +5,7 @@ export default function Nav() {
     <nav style={{ display: 'flex', gap: '16px', padding: '16px' }}>
       <Link href="/">Bot</Link>
       <Link href="/ledger">Trade history</Link>
+      <Link href="/simulator">Simulator</Link>
     </nav>
   );
 }
