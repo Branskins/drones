@@ -209,13 +209,26 @@ class Grid(Strategy):
             self._initialized = True
             return self._ladder(candle.close)
 
+        rung_buys = [o for o in broker.open_orders() if o.side == 'buy']
+        step = self.params.get('step_pct', 4.0) / 100
+
+        # Opt-in (`extend_below`): every rung is filled and price has fallen
+        # a full step below the cheapest lot, so the ladder is out of reach.
+        # Lay a fresh ladder under the current price with whatever budget is
+        # left. Existing lots and their sells are never touched.
+        if self.params.get('extend_below') and not rung_buys:
+            lots = portfolio.open_lots()
+            if lots and candle.close < min(l.entry_price for l in lots) * (1 - step):
+                # Profits can lift cash above what the budget cap still allows.
+                room = min(self._available_usd(portfolio, broker),
+                           self.params['budget_usd'] - portfolio.deployed_usd())
+                return self._ladder(candle.close, max_notional=room)
+
         recenter_pct = self.params.get('recenter_pct')
         if not recenter_pct:
             return []
-        rung_buys = [o for o in broker.open_orders() if o.side == 'buy']
         if not rung_buys:
             return []  # every rung is inventory; sells above will re-arm them
-        step = self.params.get('step_pct', 4.0) / 100
         implied_anchor = max(o.price for o in rung_buys) / (1 - step)
         if candle.close <= implied_anchor * (1 + recenter_pct / 100):
             return []
