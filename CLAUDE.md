@@ -35,7 +35,7 @@ python ledgers.py {csv|ledger|db}
 python trades_history.py {csv|trade|db}
 ```
 
-There is no test suite or linter configured for the Python code.
+There is no test framework or linter configured for the Python code. `python -m backtest.selftest` is a standalone engine self-test (synthetic candles, no network or DB).
 
 ### Architecture
 
@@ -52,25 +52,37 @@ The trade lifecycle across tables: `ledgers` (raw Kraken ledger entries) → `tr
 
 ## Trading bot (`bot/`) and backtests (`backtest/`)
 
+**The bot trades real money** (live since 2026-07-22). Read `docs/live-operations.md` before changing `bot/` or `strategy_config`; setting `kill_switch=true` stops it.
+
+**Don't run `python -m bot.run` locally in live mode.** It uses the same database as the scheduled run. Without `ALLOW_LIVE=1` it still records fills, but their follow-up orders are marked `failed`, and a lot can be left `exiting` with no sell. A local run can also overlap the scheduled one.
+
 ### Commands
 
 ```bash
 python -m bot.run                    # one stateless bot cycle (what GH Actions cron runs)
 python -m bot.data                   # refresh OHLC candle caches + market_data table
 python -m bot.legacy_import          # (re-)import pre-bot lots with +1% net targets; prints report
+python -m bot.legacy_import --recompute-targets  # after a fee/gain change; may cancel resting sells
+python -m bot.legacy_import --backfill-trades    # mark closed legacy lots sold in `trades`
+python -m backtest.merge_historical  # merge downloaded Kraken archives into the candle caches
 python -m backtest.study             # strategy comparison sweep -> docs/strategy-study.md
+python -m backtest.selftest          # engine self-test on synthetic candles
 python -m backtest.validate_baseline # accounting validation gate vs real realized_pnl rows
 ```
 
 ### Architecture
 
 - **Modes** (`strategy_config` table, key `mode`): `off` | `paper` | `live`. Paper mode records orders in the `orders` table and fills them against the public ticker (`bot/executor.py:reconcile_paper`) — it never calls Kraken's private API. Live mode is double-gated: env `ALLOW_LIVE=1` AND config `confirm_live=true`; additionally `live_validate_only` (default true) sends AddOrder with `validate=true`. Live reconciliation (`reconcile_live`) tracks orders via QueryOrders and recovers crashed `pending` orders by userref lookup; with the gate closed, live mode reconciles + snapshots but creates no orders. Both modes share one fill-accounting path (`_apply_fill`). `bot/legacy.py` maintains the rolling window of legacy +1%-net resting sells (live cycle only; requires gate open AND `live_validate_only=false`).
-- **Cycle** (`bot/run.py`, stateless — all state in Supabase): refresh candles → hydrate strategy state from DB → reconcile fills (fill hooks rest the paired sell / re-arm grid rungs) → guardrails (`bot/risk.py`: budget cap, max lots, orders/day, drawdown, data freshness; sells are never vetoed) → strategy decision → execute → snapshot + email alerts (`bot/monitor.py`, `bot/notify.py`, needs `SMTP_APP_PASSWORD`).
+- **Cycle** (`bot/run.py`, stateless — all state in Supabase): refresh candles → hydrate strategy state from DB → reconcile fills (fill hooks rest the paired sell / re-arm grid rungs; these orders do not pass through `filter_intents`) → strategy decision (skipped when the live gate is closed or candles are stale) → guardrails on its intents (`bot/risk.py:filter_intents`: budget cap, max lots, orders/day, drawdown; sells are never vetoed) → execute → legacy exits (`bot/legacy.py`, live mode) → snapshot + email alerts (`bot/monitor.py`, `bot/notify.py`, needs `SMTP_APP_PASSWORD`).
 - **Strategies** (`bot/strategies.py`): `dca_tp` (fixed-cadence DCA + net take-profit), `dca_dip` (SMA-tiered dip buying, inventory recycling, optional drawdown stop), `grid` (rung ladder with band recentering — `recenter_pct` rebuilds unfilled rungs around price after it walks up out of the band; without it the grid goes dormant after one trend). One implementation serves both backtest (`backtest/engine.py` drives `on_candle`/fill hooks per candle) and the live cycle (hydrated from DB, driven by ticker). Take-profit targets are NET of fees (`Lot.target_for_net_gain`).
 - **Accounting** (`bot/models.py`): `Portfolio`/`Lot` are the single accounting implementation shared by backtest and production; `backtest/validate_baseline.py` must pass (reproduces the real account's `realized_pnl` to the cent) before trusting any backtest change.
-- **Tables** (`sql/bot.ddl.sql`): `orders` (state machine: pending→submitted/open→filled|canceled|failed), `lots` (open→exiting→closed; `strategy='legacy'` rows are the 78 pre-bot lots awaiting +1% net exit), `market_data` (candles), `strategy_config` (jsonb key/value, editable knobs), `equity_snapshots`, `bot_events` (structured log; error severity triggers email).
+- **Tables** (`sql/bot.ddl.sql`): `orders` (state machine: pending→submitted/open→filled|canceled|failed), `lots` (open→exiting→closed; `strategy='legacy'` rows are pre-bot lots (78 imported) exiting at +1% net), `market_data` (candles), `strategy_config` (jsonb key/value, editable knobs), `equity_snapshots`, `bot_events` (structured log; error severity triggers email).
 - **Scheduling**: `.github/workflows/bot.yml`, 15-min cron with a concurrency group. Secrets required — see `docs/human-actions.md`.
 - Candle caches live in `backtest/data/*.csv` (~2 years of daily candles from the public API; deeper history is a documented manual download).
+- **Fees**: the account's maker fee is 0.40% (`fee_maker_pct`), but `FeeModel` and `backtest/study.py` default to 0.25%, so `docs/strategy-study.md` understates costs.
+- **Keys**: the bot reads `PUBLIC_KEY`/`PRIVATE_KEY`; CI fills them from the `KRAKEN_BOT_*` secrets, so a local run uses the `.env` pipeline key.
+- **Grid**: a partial ladder is not topped up until a recenter. `extend_below` (off by default) lays a new ladder once every rung is filled and price drops a step below the cheapest lot.
+- `bot.run` and `bot.data` rewrite the tracked `backtest/data/*.csv` files.
 
 ## Web app (`web/`)
 
@@ -93,6 +105,6 @@ Requires `web/.env.local` (see `.env.local.example`): `NEXT_PUBLIC_SUPABASE_URL`
   - `lib/supabase/server.ts` — Server Components / Route Handlers / Server Actions (cookie read/write via `next/headers`).
   - `lib/supabase/proxy.ts` — the proxy/middleware request-response cycle (cookie read/write via the `NextRequest`/`NextResponse` pair).
 - **Data flow**: `app/page.tsx` (Server Component) is the bot dashboard: stale-run warning (`STALE_AFTER_HOURS`), unsold-lot totals, realized profit by month, resting orders and lots with distance to target, and events worded by `lib/describe-event.ts`. Calculations are pure functions in `lib/bot-stats.ts`. `app/ledger/page.tsx` → `components/ledger.tsx` lists `trades` rows with status `available` (read-only). `/performance` redirects to `/`.
-- **Simulator** (`/simulator`): read-only what-if page comparing edited grid settings with the live `strategy_config`, on made-up price paths from today's lots or on past Kraken daily candles. `lib/grid-sim.ts` is a TypeScript port of `bot/strategies.py:Grid`, `bot/risk.py:filter_intents` and the fill rules in `backtest/engine.py`; change them together.
+- **Simulator** (`/simulator`): read-only what-if page comparing edited grid settings with the live `strategy_config`, on made-up price paths from today's lots or on past Kraken daily candles. `lib/grid-sim.ts` is a TypeScript port of `bot/strategies.py:Grid`, `bot/risk.py:filter_intents` and the fill rules in `backtest/engine.py`; change them together, including the config fallbacks in `liveSettings` (`app/simulator/page.tsx`).
 - **Kraken integration** (`lib/kraken.ts`): `fetchPriceData()` — public ticker for BTC/ETH, cached 30s (`next: { revalidate: 30 }`), used by the dashboard and exposed to the client via `app/api/ticker/route.ts` (polled every 30s from `ticker.tsx`/`ledger-table.tsx`). Selling was removed on purpose: the bot manages every lot, and a manual sell would not update its `lots` table.
 - P&L on `/ledger` is computed client-side against the live bid price, separately from the server-side `realized_pnl` table populated by the Python pipeline.
