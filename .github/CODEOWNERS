@@ -1,0 +1,27 @@
+# GitHub only enforces this if the branch rules require a code owner review.
+# That stays off while there is one reviewer, so until then this is the list of
+# files whose diffs to read yourself.
+
+# What decides whether a change passes
+/scripts/                   @Branskins
+/tests/                     @Branskins
+/.claude/                   @Branskins
+/.github/                   @Branskins
+/backtest/selftest.py       @Branskins
+/CLAUDE.md                  @Branskins
+/REVIEW.md                  @Branskins
+/web/package.json           @Branskins
+/web/package-lock.json      @Branskins
+/web/tsconfig.json          @Branskins
+/web/eslint.config.mjs      @Branskins
+/web/next.config.ts         @Branskins
+
+# Code that can lose money, leak a key or open the dashboard
+/bot/                       @Branskins
+/utils/kraken.py            @Branskins
+/sql/                       @Branskins
+/pipeline.py                @Branskins
+/requirements*.txt          @Branskins
+/.mcp.json                  @Branskins
+/web/proxy.ts               @Branskins
+/web/lib/supabase/          @Branskins
