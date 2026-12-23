@@ -111,14 +111,21 @@ def config(**overrides) -> dict:
 
 
 def run_cycle(sb: FakeSupabase, *, price: float = 100_000.0,
-              allow_live: bool = False) -> list[tuple[str, dict]]:
-    """Run one real bot cycle. Returns every private Kraken call it made."""
+              allow_live: bool = False, reject=()) -> list[tuple[str, dict]]:
+    """Run one real bot cycle. Returns every private Kraken call it made.
+
+    Kraken refuses any order priced at one of `reject`, as it does a post-only
+    order that would cross the market."""
     calls: list[tuple[str, dict]] = []
 
     def kraken(path, body=None):
         calls.append((path, dict(body or {})))
         if path.endswith('AddOrder'):
+            if round(float(body['price'])) in {round(p) for p in reject}:
+                raise ValueError('EOrder:Post only order')
             return {'txid': [f'TX{len(calls)}']}
+        if path.endswith('QueryOrders'):
+            return {t: {'status': 'open'} for t in body['txid'].split(',')}
         return {}
 
     today = datetime.now(timezone.utc)
