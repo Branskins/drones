@@ -12,6 +12,9 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
+    # Holds the live keys. Limit this environment to main in repo settings, so a
+    # workflow on any other branch cannot read them.
+    environment: trading
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
