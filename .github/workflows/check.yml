@@ -1,0 +1,44 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# No secrets and no write access: this job runs code from pull requests.
+permissions:
+  contents: read
+
+jobs:
+  check: # the ruleset on main requires this job by this name
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the next steps compare against the base branch
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" # same as the live bot
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # A PR can weaken its own checks and still pass, so point that out.
+      - name: Flag changes to what decides a pass
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          changed=$(git diff --name-only "origin/$BASE...HEAD")
+          for f in $changed; do
+            case "$f" in
+              scripts/*|tests/*|.claude/*|.github/*|backtest/selftest.py|REVIEW.md|\
+              web/package.json|web/package-lock.json|web/tsconfig.json|\
+              web/eslint.config.mjs|web/next.config.ts)
+                echo "::warning file=$f::This PR changes a file that decides what passes. Read this diff yourself." ;;
+            esac
+          done
+      - run: bash scripts/check.sh
