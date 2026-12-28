@@ -37,6 +37,7 @@
       "Bash(gh api *auto_merge*)",
       "Bash(gh api */merges*)",
       "Bash(gh api *dispatches*)",
+      "Bash(gh api *graphql*erge*)",
       "Bash(gh workflow run *)",
       "Bash(vercel *)",
       "Bash(npx vercel *)",
