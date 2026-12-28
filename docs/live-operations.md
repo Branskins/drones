@@ -46,6 +46,32 @@ in paper. Instead we used a **validate-only smoke test**:
 3. `live_validate_only=false` → real orders rest. First real fills were legacy
    sells: **+$3.26 net across 4 lots** (200→203.26).
 
+## Grid top-up (`grid.top_up`, off by default)
+
+With `"top_up": true` in the `grid` setting, a rung that has neither a resting
+buy nor an unsold lot is placed again at its original price (`grid:topup`
+orders). It only places below the current price and within the budget, the
+open-lots limit, the daily order cap and the drawdown guard.
+
+- **Cancelling a rung on Kraken brings it back** on the next cycle. To pull
+  rungs, turn `top_up` off (or set `kill_switch`) first. The old workaround of
+  cancelling every rung to force a new ladder is for `top_up` off.
+- **Retry limit:** a rung that is rejected or canceled 3 times in a UTC day is
+  left until the next day. A persistent cause such as insufficient funds
+  therefore costs up to 3 orders (and error emails) per rung per day.
+- **Unconfirmed submits are never retried.** After a timeout or `EService`
+  error the order may be resting on Kraken, so the rung is skipped until the
+  next new ladder (`grid_rung_unconfirmed` event). Check Kraken's open orders
+  for an untracked buy.
+- **Validate-only:** no top-up while `live_validate_only` is true.
+- **The ladder record** is `strategy_config.grid_ladder_live` (`_paper` for
+  paper), written by the bot. Don't edit it. A ladder laid before the record
+  existed is rebuilt from its `grid:rung` orders using the current `step_pct`
+  and `band_pct`, so turn `top_up` on before changing either. If the orders
+  don't fit (the step changed, or the ladder was torn down), the bot logs
+  `grid_top_up_no_ladder` and tops up nothing until the next new ladder. A
+  recorded ladder keeps its own step and band until then.
+
 ## Gotchas found during go-live (all fixed)
 
 ### 1. Real maker fee is 0.40%, not 0.25%
@@ -66,9 +92,9 @@ orders (`pending`/`submitted`/`open`) **or** open lots. Invariant: a strategy is
 ### 3. `max_orders_per_day` must fit a full cycle's orders
 The cap was 12. A single cycle can want 7 grid rungs + up to ~6 legacy
 re-places, and validate-only runs also consume the daily budget. The first real
-cycle hit the cap at 12 and placed only 5 of 7 rungs — and the grid has **no
-top-up logic**, so a partial ladder stays partial until a recenter. Fix: raised
-to 50. Keep it comfortably above `(rungs + legacy window size)`.
+cycle hit the cap at 12 and placed only 5 of 7 rungs, and without `grid.top_up`
+(see below) a partial ladder stays partial until a recenter. Fix: raised to 50.
+Keep it comfortably above `(rungs + legacy window size)`.
 
 ### 4. Legacy sells bypass the daily order cap
 `bot/legacy.py` calls `execute_intents` directly, not through
@@ -79,10 +105,6 @@ bounds strategy (grid) orders.
 
 ## Known limitations / open items
 
-- **Grid partial ladder doesn't self-heal.** If some rungs are vetoed/rejected,
-  the grid won't top up the missing ones until price moves enough to trigger a
-  recenter. Workaround: cancel the resting rungs so the next cycle re-lays a full
-  ladder. A proper fix (place only the missing rungs) is not yet implemented.
 - **Validate-only re-lays the ladder every cycle.** Because validated orders come
   back `canceled`, `initialized` stays false and the grid re-submits all rungs
   each cycle — harmless noise that accumulates `canceled` rows. Stops the moment

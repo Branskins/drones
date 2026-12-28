@@ -13,13 +13,14 @@ live_validate_only is set false. Legacy lot exits (bot/legacy.py) activate
 with the same gate.
 """
 
+import math
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
 
 from bot import data, db, executor, legacy, monitor, risk, ticker
 from bot.models import Candle, FeeModel, Lot
-from bot.strategies import REGISTRY
+from bot.strategies import REGISTRY, maybe_resting
 
 
 def hydrate_strategy(sb, strategy, *, mode: str, candles, config: dict) -> None:
@@ -48,6 +49,92 @@ def hydrate_strategy(sb, strategy, *, mode: str, candles, config: dict) -> None:
     state['initialized'] = bool(live_orders or open_lots)
     state['peak_equity'] = risk.peak_equity(sb, mode)
     strategy.hydrate(**state)
+
+
+def infer_ladder(sb, *, mode: str, pair: str, step_pct: float,
+                 band_pct: float) -> dict | None:
+    """Rebuild the record of a ladder laid before it was recorded, from its
+    'grid:rung' orders. Rejected and filled rungs have rows too, so the highest
+    one is the top rung. None if the rows do not make one standing ladder."""
+    rows = (sb.table('orders').select('price,state,created_at')
+            .eq('mode', mode).eq('strategy', 'grid').eq('pair', pair)
+            .eq('side', 'buy').eq('reason', 'grid:rung')
+            .order('id', desc=True).limit(100).execute().data)
+    batch: list[dict] = []
+    for row in rows:
+        # A ladder is inserted in one go, highest price first.
+        if batch and (
+                float(row['price']) <= float(batch[-1]['price'])
+                or datetime.fromisoformat(batch[0]['created_at'])
+                - datetime.fromisoformat(row['created_at']) > timedelta(minutes=5)):
+            break
+        batch.append(row)
+    if not batch:
+        return None
+    states = {row['state'] for row in batch}
+    if 'canceled' in states and not states & {'pending', 'submitted', 'open'}:
+        return None  # torn down, or a validate-only run that never rested
+    ratio = 1 - step_pct / 100
+    anchor = float(batch[-1]['price']) / ratio
+    for row in batch:
+        price = float(row['price'])
+        rung = round(math.log(price / anchor) / math.log(ratio))
+        if abs(anchor * ratio ** rung / price - 1) > 1e-4:
+            return None  # step_pct has changed since
+    return {'anchor': anchor, 'step_pct': step_pct, 'band_pct': band_pct,
+            'rungs': None, 'laid_at': batch[-1]['created_at']}
+
+
+def hydrate_ladder(sb, strategy, *, mode: str, pair: str, config: dict) -> None:
+    """Restore what grid `top_up` needs. Runs after the fill hooks, so that a
+    re-arm that just failed is already on record."""
+    # Validate-only orders come back canceled, so a top-up would never stick.
+    top_up = (strategy.params.get('top_up') is True
+              and not (mode == 'live' and config.get('live_validate_only', True)))
+    record = config.get(f'grid_ladder_{mode}')
+    if record and record.get('pair') != pair:
+        record = None
+    if top_up and not record:
+        record = infer_ladder(
+            sb, mode=mode, pair=pair,
+            step_pct=strategy.params.get('step_pct', 4.0),
+            band_pct=strategy.params.get('band_pct', 25))
+        # _initialized: something is working, so there should be a ladder.
+        if not record and strategy._initialized:
+            db.log_event(sb, 'warn', 'grid_top_up_no_ladder',
+                         {'note': 'nothing to top up until the next ladder'})
+    dead = []
+    if top_up and record:
+        # The margin covers clock drift between this runner and the database.
+        since = (datetime.fromisoformat(record['laid_at'])
+                 - timedelta(minutes=5)).isoformat()
+        dead = (sb.table('orders').select('price,state,error,created_at')
+                .eq('mode', mode).eq('strategy', 'grid').eq('pair', pair)
+                .eq('side', 'buy').in_('state', ['failed', 'canceled'])
+                .gte('created_at', since)
+                .order('id', desc=True).execute().data)
+        unconfirmed = sorted({float(o['price']) for o in dead if maybe_resting(o)})
+        if unconfirmed:
+            db.log_event(sb, 'warn', 'grid_rung_unconfirmed',
+                         {'prices': unconfirmed,
+                          'note': 'may be resting on Kraken; not topped up'})
+    strategy.hydrate(top_up=top_up, ladder_record=record, dead_rungs=dead)
+
+
+def save_ladder(sb, strategy, *, mode: str, pair: str, config: dict) -> None:
+    """Persist the ladder record. Nothing is written until `top_up` has been
+    switched on once; after that it stays current even while switched off."""
+    key = f'grid_ladder_{mode}'
+    record = getattr(strategy, '_ladder_record', None)
+    if not record or (strategy.params.get('top_up') is not True
+                      and key not in config):
+        return
+    record = {**record, 'pair': pair}
+    if record != config.get(key):
+        sb.table('strategy_config').upsert({
+            'key': key, 'value': record,
+            'updated_at': datetime.now(timezone.utc).isoformat(),
+        }, on_conflict='key').execute()
 
 
 def cancel_stale_entries(sb, broker, config: dict) -> None:
@@ -153,6 +240,8 @@ def cycle() -> int:
                   mode=mode, name=name, pair=pair, config=config)
 
     # 3. Decide.
+    if name == 'grid':
+        hydrate_ladder(sb, strategy, mode=mode, pair=pair, config=config)
     broker = executor.DbBroker(sb, mode, name)
     cancel_stale_entries(sb, broker, params)
     portfolio = executor.load_portfolio(sb, mode, name, params['budget_usd'])
@@ -167,6 +256,8 @@ def cycle() -> int:
         intents = []
     else:
         intents = strategy.on_candle(decision_candle, portfolio, broker)
+        # Before the orders: after a crash, top-up can then finish the ladder.
+        save_ladder(sb, strategy, mode=mode, pair=pair, config=config)
 
     # Persist any target changes the strategy made to existing lots (recycling).
     for intent in intents:

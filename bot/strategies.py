@@ -7,12 +7,30 @@ cadence when unfilled. Exits are resting GTC limit sells (maker fee).
 """
 
 from collections import deque
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from bot.models import Candle, FeeModel, Intent, Lot, Portfolio
 
 # Cash headroom so a batch-sized limit buy plus its maker fee always clears.
 FEE_HEADROOM = 1.01
+
+# Grid top-up: how often one rung may be rejected or canceled per UTC day before
+# it is left alone until tomorrow. Each try counts against max_orders_per_day.
+MAX_RUNG_ATTEMPTS = 3
+
+
+def maybe_resting(order: dict) -> bool:
+    """Whether a failed order might be on Kraken anyway. A timeout or a Kraken
+    service error does not say if the order arrived, so placing it again could
+    double it."""
+    if order['state'] != 'failed':
+        return False
+    error = order.get('error') or ''
+    if error.startswith(('live gate closed', 'pending order not found')):
+        return False  # never reached Kraken
+    rejected = error.startswith('E') and not error.startswith(
+        ('EService', 'EGeneral:Internal'))
+    return not rejected
 
 
 class Strategy:
@@ -177,12 +195,20 @@ class Grid(Strategy):
     and away from the ladder by `recenter_pct`, the unfilled rungs are torn
     down and rebuilt around the current price (filled lots and their sells
     are never touched) — without this the grid goes dormant after one trend
-    (the 12-year backtest's BTC grid made zero trades in 12 years)."""
+    (the 12-year backtest's BTC grid made zero trades in 12 years).
+
+    Opt-in (`top_up`): a rung of the current ladder that has neither a resting
+    buy nor an unsold lot is placed again at its original price."""
     name = 'grid'
 
     def __init__(self, params: dict, fees: FeeModel | None = None):
         super().__init__(params, fees)
         self._initialized = False
+        self._top_up = params.get('top_up') is True
+        # The ladder last laid: anchor, step_pct, band_pct, rungs, laid_at.
+        self._ladder_record = None
+        # Failed and canceled buy orders since then.
+        self._dead_rungs = []
 
     def _rung_prices(self, anchor: float, max_notional: float | None = None) -> list[float]:
         step = self.params.get('step_pct', 4.0) / 100
@@ -204,40 +230,95 @@ class Grid(Strategy):
         return [self._entry_intent(batch, rung, f'{self.name}:rung', ttl=0)
                 for rung in self._rung_prices(anchor, max_notional)]
 
+    def _lay(self, candle: Candle, max_notional: float | None = None) -> list[Intent]:
+        """A new ladder under the current price, remembered for top-ups."""
+        intents = self._ladder(candle.close, max_notional)
+        self._ladder_record = {
+            'anchor': candle.close,
+            'step_pct': self.params.get('step_pct', 4.0),
+            'band_pct': self.params.get('band_pct', 25),
+            'rungs': len(intents),
+            'laid_at': candle.ts.isoformat(),
+        }
+        return intents
+
+    def _missing_rungs(self, candle, portfolio, broker) -> list[float]:
+        """Prices `top_up` should place again, highest first."""
+        ladder = self._ladder_record
+        if not (self._top_up and ladder):
+            return []
+        step = ladder['step_pct'] / 100
+        floor = ladder['anchor'] * (1 - ladder['band_pct'] / 100)
+        batch = self.params['batch_usd']
+        count = ladder['rungs']
+        if count is None:  # a ladder laid before it was recorded
+            count = int(self.params['budget_usd'] // batch)
+
+        def near(a: float, b: float) -> bool:
+            return abs(a / b - 1) < step / 2
+
+        taken = [o.price for o in broker.open_orders() if o.side == 'buy']
+        taken += [lot.entry_price for lot in portfolio.open_lots()]
+        room = min(self.params['budget_usd'] - portfolio.deployed_usd()
+                   - broker.reserved_buy_usd(),
+                   self._available_usd(portfolio, broker))
+        today = candle.ts.date()
+
+        missing = []
+        price = ladder['anchor']
+        for _ in range(count):
+            price *= (1 - step)
+            if price < floor or room * 1.0001 < batch:
+                break
+            if price >= candle.close or any(near(t, price) for t in taken):
+                continue
+            dead = [o for o in self._dead_rungs if near(float(o['price']), price)]
+            tried_today = sum(
+                datetime.fromisoformat(o['created_at']).date() == today
+                for o in dead)
+            if tried_today >= MAX_RUNG_ATTEMPTS or any(map(maybe_resting, dead)):
+                continue
+            missing.append(price)
+            room -= batch
+        return missing
+
     def on_candle(self, candle, portfolio, broker) -> list[Intent]:
         if not self._initialized:
             self._initialized = True
-            return self._ladder(candle.close)
+            return self._lay(candle)
 
         rung_buys = [o for o in broker.open_orders() if o.side == 'buy']
         step = self.params.get('step_pct', 4.0) / 100
+        missing = self._missing_rungs(candle, portfolio, broker)
 
         # Opt-in (`extend_below`): every rung is filled and price has fallen
         # a full step below the cheapest lot, so the ladder is out of reach.
         # Lay a fresh ladder under the current price with whatever budget is
         # left. Existing lots and their sells are never touched.
-        if self.params.get('extend_below') and not rung_buys:
+        if self.params.get('extend_below') and not rung_buys and not missing:
             lots = portfolio.open_lots()
             if lots and candle.close < min(l.entry_price for l in lots) * (1 - step):
                 # Profits can lift cash above what the budget cap still allows.
                 room = min(self._available_usd(portfolio, broker),
                            self.params['budget_usd'] - portfolio.deployed_usd())
-                return self._ladder(candle.close, max_notional=room)
+                return self._lay(candle, max_notional=room)
 
+        # Rungs about to be topped up count as part of the ladder here.
+        unfilled = [o.price for o in rung_buys] + missing
         recenter_pct = self.params.get('recenter_pct')
-        if not recenter_pct:
-            return []
-        if not rung_buys:
-            return []  # every rung is inventory; sells above will re-arm them
-        implied_anchor = max(o.price for o in rung_buys) / (1 - step)
-        if candle.close <= implied_anchor * (1 + recenter_pct / 100):
-            return []
+        # With nothing unfilled, every rung is inventory; sells will re-arm them.
+        if recenter_pct and unfilled:
+            implied_anchor = max(unfilled) / (1 - step)
+            if candle.close > implied_anchor * (1 + recenter_pct / 100):
+                # Price left the band upward: rebuild the unfilled rungs up here.
+                for order in rung_buys:
+                    broker.cancel(order.id)
+                available = self._available_usd(portfolio, broker)
+                return self._lay(candle, max_notional=available)
 
-        # Price left the band upward: rebuild the unfilled rungs up here.
-        for order in rung_buys:
-            broker.cancel(order.id)
-        available = self._available_usd(portfolio, broker)
-        return self._ladder(candle.close, max_notional=available)
+        return [self._entry_intent(self.params['batch_usd'], price,
+                                   f'{self.name}:topup', ttl=0)
+                for price in missing]
 
     def on_buy_fill(self, lot: Lot, candle: Candle) -> list[Intent]:
         step = self.params.get('step_pct', 4.0) / 100

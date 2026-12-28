@@ -1,6 +1,6 @@
 import Nav from '@/components/nav';
 import Simulator from '@/components/simulator';
-import type { Settings, SimCandle, StartState } from '@/lib/grid-sim';
+import { inferLadder, type Settings, type SimCandle, type StartState } from '@/lib/grid-sim';
 import { fetchDailyCandles, fetchPriceData } from '@/lib/kraken';
 import { createClient } from '@/lib/supabase/server';
 
@@ -21,6 +21,7 @@ function liveSettings(config: Map<string, unknown>): Settings {
     recenter_pct: num(grid.recenter_pct, 0),
     min_net_pct: num(grid.min_net_pct, 0.5),
     extend_below: grid.extend_below === true,
+    top_up: grid.top_up === true,
     max_open_lots: num(config.get('max_open_lots'), 10),
     max_orders_per_day: num(config.get('max_orders_per_day'), 12),
     max_drawdown_pct: num(config.get('max_drawdown_pct'), 100),
@@ -30,7 +31,7 @@ function liveSettings(config: Map<string, unknown>): Settings {
 
 export default async function SimulatorPage() {
   const supabase = await createClient();
-  const [configRes, lotRes, orderRes, snapshotRes, candles, btc] = await Promise.all([
+  const [configRes, lotRes, orderRes, rungRes, snapshotRes, candles, btc] = await Promise.all([
     supabase.from('strategy_config').select('key,value'),
     supabase.from('lots').select().eq('mode', 'live').eq('strategy', 'grid'),
     supabase
@@ -39,6 +40,16 @@ export default async function SimulatorPage() {
       .eq('mode', 'live')
       .eq('strategy', 'grid')
       .in('state', ['pending', 'submitted', 'open']),
+    // For bot/run.py:infer_ladder, when the ladder has no record yet.
+    supabase
+      .from('orders')
+      .select()
+      .eq('mode', 'live')
+      .eq('strategy', 'grid')
+      .eq('side', 'buy')
+      .eq('reason', 'grid:rung')
+      .order('id', { ascending: false })
+      .limit(100),
     // Deliberately the same query as bot/risk.py:peak_equity, including its lack
     // of paging, so the drawdown guard starts from the peak the bot itself sees.
     supabase.from('equity_snapshots').select('cash_usd,inventory_value_usd').eq('mode', 'live'),
@@ -48,7 +59,7 @@ export default async function SimulatorPage() {
       .catch(() => null),
   ]);
 
-  const error = [configRes, lotRes, orderRes, snapshotRes].find((r) => r.error)?.error?.message;
+  const error = [configRes, lotRes, orderRes, rungRes, snapshotRes].find((r) => r.error)?.error?.message;
   const price = btc ?? candles.at(-1)?.close;
   const problem =
     (error && `Could not read the bot data: ${error}`) ||
@@ -69,7 +80,26 @@ export default async function SimulatorPage() {
 
   const config = new Map((configRes.data ?? []).map((r) => [r.key as string, r.value as unknown]));
   const lots = lotRes.data ?? [];
+  const settings = liveSettings(config);
+  // As in bot/run.py:hydrate_ladder.
+  const recorded = config.get('grid_ladder_live') as StartState['ladder'] & { pair?: string };
+  const pair = config.get('pair') ?? 'XBTUSD';
+  const ladder =
+    recorded?.pair === pair
+      ? recorded
+      : inferLadder(
+          (rungRes.data ?? [])
+            .filter((o) => o.pair === pair)
+            .map((o) => ({
+              price: Number(o.price),
+              state: o.state,
+              created: Date.parse(o.created_at),
+            })),
+          settings.step_pct,
+          settings.band_pct,
+        );
   const start: StartState = {
+    ladder,
     lots: lots
       .filter((l) => l.state !== 'closed')
       .map((l) => ({
@@ -103,7 +133,7 @@ export default async function SimulatorPage() {
         </p>
       )}
       <Simulator
-        live={liveSettings(config)}
+        live={settings}
         start={start}
         history={candles}
         price={price}

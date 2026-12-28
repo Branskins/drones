@@ -17,6 +17,8 @@ export interface Settings {
   recenter_pct: number;
   min_net_pct: number;
   extend_below: boolean;
+  /** Place a missing rung again at its original price. */
+  top_up: boolean;
   max_open_lots: number;
   max_orders_per_day: number;
   max_drawdown_pct: number;
@@ -45,11 +47,49 @@ export interface StartOrder {
   lotId: number | null;
 }
 
+/** The ladder last laid, as the bot records it (strategy_config.grid_ladder_live). */
+export interface Ladder {
+  anchor: number;
+  step_pct: number;
+  band_pct: number;
+  /** null for a ladder laid before the bot recorded it. */
+  rungs: number | null;
+}
+
+/** A grid:rung order, as far as inferLadder needs it. */
+export interface RungRow {
+  price: number;
+  state: string;
+  /** Milliseconds since the epoch. */
+  created: number;
+}
+
+/** run.py:infer_ladder. `rows` are the grid:rung buys, newest first. */
+export function inferLadder(rows: RungRow[], step_pct: number, band_pct: number): Ladder | null {
+  const batch: RungRow[] = [];
+  for (const row of rows) {
+    const previous = batch.at(-1);
+    if (previous && (row.price <= previous.price || batch[0].created - row.created > 300_000)) break;
+    batch.push(row);
+  }
+  if (!batch.length) return null;
+  const resting = batch.some((r) => ['pending', 'submitted', 'open'].includes(r.state));
+  if (!resting && batch.some((r) => r.state === 'canceled')) return null;
+  const ratio = 1 - step_pct / 100;
+  const anchor = batch[batch.length - 1].price / ratio;
+  const fits = batch.every((r) => {
+    const rung = Math.round(Math.log(r.price / anchor) / Math.log(ratio));
+    return Math.abs((anchor * ratio ** rung) / r.price - 1) <= 1e-4;
+  });
+  return fits ? { anchor, step_pct, band_pct, rungs: null } : null;
+}
+
 export interface StartState {
   lots: StartLot[];
   orders: StartOrder[];
   realized: number;
   peakEquity: number;
+  ladder?: Ladder | null;
 }
 
 export const EMPTY_START: StartState = { lots: [], orders: [], realized: 0, peakEquity: 0 };
@@ -104,6 +144,7 @@ export function simulate(
   let fees = 0;
   let roundTrips = 0;
   let ordersToday = 0;
+  let record: Ladder | null = start.ladder ?? null;
 
   const deployed = () => lots.reduce((sum, l) => sum + l.cost + l.fee, 0);
   const equityAt = (price: number) => cash + lots.reduce((sum, l) => sum + l.volume, 0) * price;
@@ -133,6 +174,37 @@ export function simulate(
     return rungs;
   };
 
+  /** A new ladder, remembered for top-ups. */
+  const lay = (anchor: number, maxNotional: number, idx: number): Order[] => {
+    const rungs = ladder(anchor, maxNotional, idx);
+    record = { anchor, step_pct: s.step_pct, band_pct: s.band_pct, rungs: rungs.length };
+    return rungs;
+  };
+
+  /** Grid._missing_rungs. The simulator has no rejected or canceled orders. */
+  const missingRungs = (close: number): number[] => {
+    if (!s.top_up || !record) return [];
+    const gap = record.step_pct / 100;
+    const floor = record.anchor * (1 - record.band_pct / 100);
+    const count = record.rungs ?? Math.floor(s.budget_usd / s.batch_usd);
+    const taken = [
+      ...orders.filter((o) => o.side === 'buy').map((o) => o.price),
+      ...lots.map((l) => l.cost / l.volume),
+    ];
+    const reserved = reservedBuys();
+    let room = Math.min(s.budget_usd - deployed() - reserved, cash - reserved);
+    const missing: number[] = [];
+    let price = record.anchor;
+    for (let k = 0; k < count; k++) {
+      price *= 1 - gap;
+      if (price < floor || room * 1.0001 < s.batch_usd) break;
+      if (price >= close || taken.some((t) => Math.abs(t / price - 1) < gap / 2)) continue;
+      missing.push(price);
+      room -= s.batch_usd;
+    }
+    return missing;
+  };
+
   /** The order that follows a fill. The bot sends these without risk checks. */
   const execute = (order: Order, idx: number): Order | null => {
     const notional = order.volume * order.price;
@@ -158,19 +230,25 @@ export function simulate(
 
   /** Grid.on_candle: which new buys the strategy wants today. */
   const decide = (close: number, idx: number): Order[] => {
-    if (orders.length === 0 && lots.length === 0) return ladder(close, s.budget_usd, idx);
+    if (orders.length === 0 && lots.length === 0) return lay(close, s.budget_usd, idx);
 
     const rungs = orders.filter((o) => o.side === 'buy');
-    if (rungs.length === 0) {
+    const missing = missingRungs(close);
+    if (s.extend_below && rungs.length === 0 && missing.length === 0 && lots.length > 0) {
       const lowest = Math.min(...lots.map((l) => l.cost / l.volume));
-      if (!s.extend_below || close >= lowest * (1 - step)) return [];
-      return ladder(close, Math.min(cash, s.budget_usd - deployed()), idx);
+      if (close < lowest * (1 - step)) {
+        return lay(close, Math.min(cash, s.budget_usd - deployed()), idx);
+      }
     }
-    if (!s.recenter_pct) return [];
-    const anchor = Math.max(...rungs.map((o) => o.price)) / (1 - step);
-    if (close <= anchor * (1 + s.recenter_pct / 100)) return [];
-    orders = orders.filter((o) => o.side !== 'buy');
-    return ladder(close, cash, idx);
+    const unfilled = [...rungs.map((o) => o.price), ...missing];
+    if (s.recenter_pct && unfilled.length) {
+      const anchor = Math.max(...unfilled) / (1 - step);
+      if (close > anchor * (1 + s.recenter_pct / 100)) {
+        orders = orders.filter((o) => o.side !== 'buy');
+        return lay(close, cash, idx);
+      }
+    }
+    return missing.map((price) => buyOrder(price, idx));
   };
 
   const result: SimResult = {

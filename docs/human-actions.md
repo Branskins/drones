@@ -79,8 +79,10 @@ Things the autonomous implementation could not do itself. Ordered by phase.
    as a passive-income line (left out of scope for now).
 10. Reach a lower Kraken maker-fee tier (see item 6) — the biggest remaining
     per-trade cost lever now that entries use post-only limit orders.
-11. Grid partial-ladder self-heal + weekly summary email — see the "Known
-    limitations" in `docs/live-operations.md`.
+11. Weekly summary email — see the "Known limitations" in
+    `docs/live-operations.md`.
+12. Decide whether to switch on `grid.top_up` — see "Grid top-up" in
+    `docs/live-operations.md`.
 
 (The earlier "commit the changes on main" item is done — the bot is deployed and
 running from `main`.)

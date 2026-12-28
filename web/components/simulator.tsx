@@ -20,7 +20,7 @@ const YOURS = '#3987e5';
 const CURRENT = '#d95926';
 const PATHS = 200;
 
-type NumberKey = Exclude<keyof Settings, 'extend_below'>;
+type NumberKey = Exclude<keyof Settings, 'extend_below' | 'top_up'>;
 type PathKey = 'to' | 'days' | 'swing';
 type Mode = 'today' | 'past';
 
@@ -86,6 +86,7 @@ const CONFIG_PATH: Partial<Record<keyof Settings, string>> = {
   recenter_pct: 'grid.recenter_pct',
   min_net_pct: 'grid.min_net_pct',
   extend_below: 'grid.extend_below',
+  top_up: 'grid.top_up',
 };
 
 const VETO_TEXT: Record<Veto, string> = {
@@ -254,6 +255,7 @@ export default function Simulator({
 }) {
   const settings = useNumbers<NumberKey>(live, [...GRID_FIELDS, ...RISK_FIELDS]);
   const [extendBelow, setExtendBelow] = useState(live.extend_below);
+  const [topUp, setTopUp] = useState(live.top_up);
   const path = useNumbers<PathKey>(
     {
       to: Math.round(price / 100) * 100,
@@ -267,7 +269,7 @@ export default function Simulator({
   const [seed, setSeed] = useState(1);
   const [hover, setHover] = useState<number | null>(null);
 
-  const yours: Settings = { ...settings.values, extend_below: extendBelow };
+  const yours: Settings = { ...settings.values, extend_below: extendBelow, top_up: topUp };
   const changed = (Object.keys(live) as (keyof Settings)[]).filter((k) => yours[k] !== live[k]);
 
   // All inputs as one string, so the simulations rerun only when a value really
@@ -453,6 +455,21 @@ export default function Simulator({
               </span>
             </span>
           </label>
+          <label className="flex items-start gap-2">
+            <input
+              type="checkbox"
+              className="mt-1.5"
+              checked={topUp}
+              onChange={(e) => setTopUp(e.target.checked)}
+            />
+            <span>
+              Replace missing buys
+              <span className="block text-sm text-neutral-400">
+                A buy that a limit or Kraken left out of the ladder is placed again at its original
+                price.
+              </span>
+            </span>
+          </label>
         </fieldset>
 
         <fieldset className={boxClass}>
@@ -491,6 +508,7 @@ export default function Simulator({
                 onClick={() => {
                   settings.reset();
                   setExtendBelow(live.extend_below);
+                  setTopUp(live.top_up);
                 }}
               >
                 Reset to current config
@@ -585,6 +603,7 @@ export default function Simulator({
               It sees one high and one low per day, so repeat trades within a day are missed.
             </li>
             <li>It assumes orders fill in full at their price and the bot runs every day.</li>
+            <li>It assumes Kraken never rejects or cancels a buy.</li>
             <li>It covers the grid only, not the old lots.</li>
             <li>The end price is your guess. The simulator does not predict BTC.</li>
           </ul>
