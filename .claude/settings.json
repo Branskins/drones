@@ -8,6 +8,12 @@
       "Read(.env.test)",
       "Read(.env.*.local)",
       "Read(*.pem)",
+      "Read(~/.ssh/**)",
+      "Read(~/.aws/**)",
+      "Read(~/.config/gh/**)",
+      "Read(~/.netrc)",
+      "Read(~/.npmrc)",
+      "Read(~/AppData/Roaming/GitHub CLI/**)",
       "Edit(/.claude/hooks/**)",
       "Edit(/.claude/settings.json)",
       "Edit(/.claude/settings.local.json)",
@@ -50,6 +56,13 @@
       "Bash(supabase *)",
       "Bash(npx supabase *)",
       "mcp__supabase"
+    ]
+  },
+  "autoMode": {
+    "environment": [
+      "$defaults",
+      "Source control: the GitHub repository Branskins/drones, which is public",
+      "Trusted domains: github.com, registry.npmjs.org, pypi.org"
     ]
   },
   "hooks": {
