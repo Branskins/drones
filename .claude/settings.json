@@ -58,13 +58,6 @@
       "mcp__supabase"
     ]
   },
-  "autoMode": {
-    "environment": [
-      "$defaults",
-      "Source control: the GitHub repository Branskins/drones, which is public",
-      "Trusted domains: github.com, registry.npmjs.org, pypi.org"
-    ]
-  },
   "hooks": {
     "Stop": [
       {
