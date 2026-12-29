@@ -1,0 +1,3 @@
+# Bash reads a Windows line ending as part of the command, so a checkout with
+# core.autocrlf=true breaks the Stop hook and check.sh.
+*.sh text eol=lf
